@@ -3,7 +3,7 @@
     Author         : Chris Titus @christitustech
     Runspace Author: @DeveloperDurp
     GitHub         : https://github.com/ChrisTitusTech
-    Version        : 26.12.10
+    Version        : 26.12.11
 #>
 
 param (
@@ -224,7 +224,7 @@ if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]:
 
 # Variable to sync between runspaces
 $sync = [Hashtable]::Synchronized(@{})
-$sync.version = "26.12.10"
+$sync.version = "26.12.11"
 $sync.IsLocalCompile = "false" -eq "true"
 $sync.configs = @{}
 $sync.Buttons = [System.Collections.Generic.List[PSObject]]::new()
@@ -6951,6 +6951,109 @@ Function Set-WinUtilService {
         }
     }
 
+}
+
+function Set-WinUtilStoreSearch {
+    param([switch]$Undo)
+
+    $storeData = "$env:LocalAppData\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalState"
+    if (-not (Test-Path -LiteralPath $storeData)) { return }
+
+    $statePath = 'HKCU:\Software\WinUtil\StoreSearch'
+    $stateKey = if (Test-Path -LiteralPath $statePath) { Get-Item -LiteralPath $statePath -ErrorAction Stop }
+    $accessSection = [System.Security.AccessControl.AccessControlSections]::Access
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+
+    $updateTarget = {
+        param($name)
+        # State can only refer to this Store folder or its immediate catalog files.
+        if ($name -ne '.' -and ($name -notlike 'store*.db' -or $name -match '[/\\:]')) {
+            throw "Invalid Store search ACL state name '$name'."
+        }
+        $path = if ($name -eq '.') { $storeData } else { Join-Path $storeData $name }
+        $saved = if ($null -ne $stateKey) { $stateKey.GetValue($name) }
+        $state = if ($saved) { $saved | ConvertFrom-Json -ErrorAction Stop }
+        if (-not (Test-Path -LiteralPath $path)) {
+            if ($Undo) { Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop }
+            return
+        }
+        $created = (Get-Item -LiteralPath $path -ErrorAction Stop).CreationTimeUtc.Ticks
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        $current = $acl.GetSecurityDescriptorSddlForm($accessSection)
+
+        if ($state) {
+            if ($created -ne $state.Created) {
+                if ($Undo) {
+                    # The Store replaced the catalog; its old ACL must not be applied to a new file.
+                    Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop
+                    return
+                }
+                throw "Store search target '$path' was replaced; undo its saved state before applying again."
+            }
+            # Windows may set SE_DACL_AUTO_INHERITED when persisting an otherwise
+            # identical ACL. Ignore that bookkeeping flag, but retain protection and ACEs.
+            $comparableCurrent = $current -replace '^D:(P?)AI', 'D:$1'
+            $comparableOriginal = $state.Original -replace '^D:(P?)AI', 'D:$1'
+            $comparableApplied = $state.Applied -replace '^D:(P?)AI', 'D:$1'
+            if ($comparableCurrent -ne $comparableOriginal -and $comparableCurrent -ne $comparableApplied) {
+                throw "Permissions on '$path' changed after the Store search tweak; leaving them intact."
+            }
+            $desired = if ($Undo) { $state.Original } else { $state.Applied }
+            if ($current -ne $desired) {
+                $acl.SetSecurityDescriptorSddlForm($desired, $accessSection)
+                Set-WinUtilStoreSearchAcl -Path $path -AclObject $acl
+            }
+            if ($Undo) { Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop }
+            return
+        }
+
+        if ($Undo) { return }
+        $rights = if ($name -eq '.') { [System.Security.AccessControl.FileSystemRights]::WriteData } else { [System.Security.AccessControl.FileSystemRights]::FullControl }
+        $rules = $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
+        if ($rules | Where-Object {
+            $_.AccessControlType -eq 'Deny' -and $_.IdentityReference -eq $everyone -and
+            $_.PropagationFlags -notmatch 'InheritOnly' -and ($_.FileSystemRights -band $rights) -eq $rights
+        }) { return }
+
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, $rights, 'Deny'))
+        $state = [ordered]@{ Created = $created; Original = $current; Applied = $acl.GetSecurityDescriptorSddlForm($accessSection) }
+        if ($null -eq $stateKey) {
+            $stateKey = New-Item -Path $statePath -Force -ErrorAction Stop
+        }
+        # Persist both states before changing permissions, so a failed write can be retried or undone.
+        New-ItemProperty -LiteralPath $statePath -Name $name -Value ($state | ConvertTo-Json -Compress) -PropertyType String -ErrorAction Stop | Out-Null
+        Set-WinUtilStoreSearchAcl -Path $path -AclObject $acl
+    }
+    if ($Undo) {
+        if ($null -eq $stateKey) { return }
+        foreach ($name in @($stateKey.GetValueNames())) { . $updateTarget $name }
+    } else {
+        # Block catalog creation before taking the snapshot of existing catalog files.
+        . $updateTarget '.'
+        $catalogs = @(Get-ChildItem -LiteralPath $storeData -File -Force -ErrorAction Stop | Where-Object Name -like 'store*.db')
+        foreach ($catalog in $catalogs) { . $updateTarget $catalog.Name }
+    }
+}
+
+function Set-WinUtilStoreSearchAcl {
+    param([string]$Path, [System.Security.AccessControl.FileSystemSecurity]$AclObject)
+
+    # Persist only the modified access section; the provider can also rewrite SACL flags.
+    $item = if ($AclObject -is [System.Security.AccessControl.DirectorySecurity]) {
+        [System.IO.DirectoryInfo]::new($Path)
+    } else {
+        [System.IO.FileInfo]::new($Path)
+    }
+    try {
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [System.IO.FileSystemAclExtensions]::SetAccessControl($item, $AclObject)
+        } else {
+            $item.SetAccessControl($AclObject)
+        }
+    } catch {
+        # Preserve saved restore data when the underlying .NET write fails.
+        throw
+    }
 }
 
 function Set-WinUtilTaskbaritem {
@@ -14013,6 +14116,15 @@ $sync.configs.applications = @'
     "winget": "XBMCFoundation.Kodi",
     "foss": true
   },
+  "WPFInstallkrita": {
+    "category": "多媒體工具",
+    "choco": "krita",
+    "content": "Krita (Image Editor)",
+    "description": "Krita is a powerful open-source painting application. It is designed for concept artists, illustrators, matte and texture artists, and the VFX industry.",
+    "link": "https://krita.org/en/features/",
+    "winget": "KDE.Krita",
+    "foss": true
+  },
   "WPFInstalllazygit": {
     "category": "開發",
     "choco": "lazygit",
@@ -16391,14 +16503,14 @@ $sync.configs.tweaks = @'
   },
   "WPFTweaksDisableStoreSearch": {
     "Content": "Microsoft Store 推薦搜尋結果 - 停用",
-    "Description": "在開始功能表中搜尋應用程式時，不顯示推薦的 Microsoft Store 應用程式。",
+    "Description": "Blocks Store search catalogs and all new files directly in the Store LocalState folder. This may affect other Store functionality. Undo restores permissions saved by WinUtil; older restrictions without saved state are left unchanged.",
     "category": "必要調校",
     "panel": "1",
     "InvokeScript": [
-      "icacls \"$Env:LocalAppData\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe\\LocalState\\store.db\" /deny *S-1-1-0:F"
+      "Set-WinUtilStoreSearch"
     ],
     "UndoScript": [
-      "icacls \"$Env:LocalAppData\\Packages\\Microsoft.WindowsStore_8wekyb3d8bbwe\\LocalState\\store.db\" /grant *S-1-1-0:F"
+      "Set-WinUtilStoreSearch -Undo"
     ],
     "link": "https://winutil.christitus.com/code-reference/tweaks/essential-tweaks/disablestoresearch"
   },
@@ -16928,7 +17040,7 @@ $sync.configs.tweaks = @'
     "category": "z__進階調校 - 注意",
     "panel": "1",
     "InvokeScript": [
-      "\n      $OneDrivePath = $Env:OneDrive\n      $OneDriveFolderExists = -not [string]::IsNullOrWhiteSpace($OneDrivePath) -and (Test-Path -LiteralPath $OneDrivePath -PathType Container -ErrorAction Stop)\n\n      if ($OneDriveFolderExists) {\n          $OneDriveAcl = Get-Acl -LiteralPath $OneDrivePath -ErrorAction Stop\n      } else {\n          Write-Host \"OneDrive folder is already absent; skipping folder permissions and cleanup.\"\n      }\n\n      try {\n          if ($OneDriveFolderExists) {\n              # Protect user files while the uninstaller runs.\n              icacls $OneDrivePath /deny \"*S-1-5-32-544:(D,DC)\"\n              if ($LASTEXITCODE -ne 0) { throw \"Unable to protect the OneDrive folder (icacls exit code $LASTEXITCODE).\" }\n          }\n\n          Write-Host \"Uninstalling OneDrive...\"\n          Start-Process -FilePath (Join-Path $Env:SystemRoot \"System32\\OneDriveSetup.exe\") -ArgumentList '/uninstall' -Wait -ErrorAction Stop\n\n          # Some of OneDrive files use explorer, and OneDrive uses FileCoAuth\n          Write-Host \"Removing leftover OneDrive Files...\"\n\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'FileCoAuth' | Stop-Process -ErrorAction Stop\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'Explorer' | Stop-Process -ErrorAction Stop\n\n          $OneDriveLeftovers = @(\"$Env:LocalAppData\\Microsoft\\OneDrive\", \"$Env:ProgramData\\Microsoft OneDrive\")\n          foreach ($LeftoverPath in $OneDriveLeftovers) {\n              if (Test-Path -LiteralPath $LeftoverPath -ErrorAction Stop) {\n                  Remove-Item -LiteralPath $LeftoverPath -Recurse -Force -ErrorAction Stop\n              }\n          }\n      } finally {\n          if ($OneDriveFolderExists) {\n              # Restore access even when uninstall or leftover cleanup fails.\n              Set-Acl -LiteralPath $OneDrivePath -AclObject $OneDriveAcl -ErrorAction Stop\n          }\n      }\n\n      if ($OneDriveFolderExists -and -not (Get-ChildItem -LiteralPath $OneDrivePath -Force -ErrorAction Stop)) {\n          # Refuse to delete if files appeared after the emptiness check.\n          [System.IO.Directory]::Delete($OneDrivePath, $false)\n          [Environment]::SetEnvironmentVariable('OneDrive', $null, 'User')\n      }\n\n      # OneSyncSvc is a per-user template; Get-Service only exposes user instances.\n      # Skip the operation if this Windows installation has no template.\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Disabled\n      }\n      "
+      "\n      $OneDrivePath = $Env:OneDrive\n      $OneDriveFolderExists = -not [string]::IsNullOrWhiteSpace($OneDrivePath) -and (Test-Path -LiteralPath $OneDrivePath -PathType Container -ErrorAction Stop)\n\n      if ($OneDriveFolderExists) {\n          $OneDriveAcl = Get-Acl -LiteralPath $OneDrivePath -ErrorAction Stop\n      } else {\n          Write-Host \"OneDrive folder is already absent; skipping folder permissions and cleanup.\"\n      }\n\n      try {\n          if ($OneDriveFolderExists) {\n              # Protect user files while the uninstaller runs.\n              icacls $OneDrivePath /deny \"*S-1-5-32-544:(D,DC)\"\n              if ($LASTEXITCODE -ne 0) { throw \"Unable to protect the OneDrive folder (icacls exit code $LASTEXITCODE).\" }\n          }\n\n          Write-Host \"Uninstalling OneDrive...\"\n          Start-Process -FilePath (Join-Path $Env:SystemRoot \"System32\\OneDriveSetup.exe\") -ArgumentList '/uninstall' -Wait -ErrorAction Stop\n\n          # Some of OneDrive files use explorer, and OneDrive uses FileCoAuth\n          Write-Host \"Removing leftover OneDrive Files...\"\n\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'FileCoAuth' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'Explorer' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n\n          $OneDriveLeftovers = @(\"$Env:LocalAppData\\Microsoft\\OneDrive\", \"$Env:ProgramData\\Microsoft OneDrive\")\n          foreach ($LeftoverPath in $OneDriveLeftovers) {\n              if (Test-Path -LiteralPath $LeftoverPath -ErrorAction Stop) {\n                  Remove-Item -LiteralPath $LeftoverPath -Recurse -Force -ErrorAction Stop\n              }\n          }\n      } finally {\n          if ($OneDriveFolderExists) {\n              # Restore access even when uninstall or leftover cleanup fails.\n              Set-Acl -LiteralPath $OneDrivePath -AclObject $OneDriveAcl -ErrorAction Stop\n          }\n      }\n\n      if ($OneDriveFolderExists -and -not (Get-ChildItem -LiteralPath $OneDrivePath -Force -ErrorAction Stop)) {\n          # Refuse to delete if files appeared after the emptiness check.\n          [System.IO.Directory]::Delete($OneDrivePath, $false)\n          [Environment]::SetEnvironmentVariable('OneDrive', $null, 'User')\n      }\n\n      # OneSyncSvc is a per-user template; Get-Service only exposes user instances.\n      # Skip the operation if this Windows installation has no template.\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Disabled\n      }\n      "
     ],
     "UndoScript": [
       "\n      Write-Host \"Installing OneDrive\"\n      winget install Microsoft.Onedrive --source winget\n\n      # Enable OneSyncSvc when the per-user service template exists\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Automatic\n      }\n      "
@@ -18113,6 +18225,7 @@ $sync.configs.icons = @'
   "keepassxc": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUtLCwsLCwjIyKjtJuKw2NKSkhFRUR0mWSz0aJUVFVapihiYgqBoGtAXTRoamng6No7gSBBQT7AzrsqbRhAQD0+QEBxjXEAAAD29fdRly5oszRHiSxbpC83Nzbq7OliqzTU2dHY5NE6eiM7Ozt9fX0qKiqmx5BFRURVVVWXmJY1eBzJysg3NzZHR0aGh4VYWVdol1MnJya5x7ObuI01NDSpq6lupVE2NjZ2s042NzWLtHUrKytYiEex1Jl4eXfD1Lvwp/rQAAAAQHRSTlOkZBL+/1mg/v8V/wX8//j//07//5JzCQD+//////z+//z//wQD+P/7A/j/+87P+vz/Jv7/lPj/Uf8o/83///v/2uzemgAAA2FJREFUeNqtVueWolAMRrA7M7oVFIKIFKWIWMau7/9Wm9wiyHjc/bE5Z85wv+S7qQQV/Zn0pii9pyqlCsxeHr8QpvjXyWuKcjopSi3vCOiVh53i+z5AGALgg7L7i4fayYdssY0dlHi7yMA/1V4Q0DycO0ZJnHlYoZQI6gbNbaMiNlI2qu5VCTM9T/wPcbuttZbLlibIzoef5Pdy3T3kAPN7IJGLEk3keQ6QVz3kCWwN27C50TIyzWjJHicIGltI8jKh56nc3jmvuIuz6545d4X/GUP1vJIHxZ8j/N2NZI1uNxneD/OGqjko5ZB2/gezd912tUorBB1UXmF3J3j6CfBm531gRusqYR2ZronROWHCaqvQsNRYQGfM1F1WCS2X5U9B1WiuyIN6Cm12FYp7e+gaRkRoFOBzlqjMwwwzWODZZOKeH/t8ZgRzaFM3vqExeVAog/WAM6LWQ0ARRwcBZbHhOXh+hs1ZmkLc5X38nHMk0U/09uF7jHCgiBxzOBS6wbtgOK4r7c0hYgs4MEINm2wESJAUmfgqEgBpcAS2WCddmekbwMOREQTHWWm8Z0NuTfARz7DRZ8oUc44xu2Eh5kQzqaRaVAKREIeKPkVCEmLrPx8Ia9a//qdZgHve7JeEB7RVEFhIx6FVKAUBiy0RqwiJktYYgUQSPnmdjtyaFDjGGktalpUTOGuiccKxW2BtWVZsHFwxPqtMCBjBKV1i4YS3RON+A43G3hqjCCUnGDd2ZviexhX4aGASmHXAFEyQsOcLYCxB64I5w0aMdwNovEdfCJPu/ZKRTaPUEOOtJvQCXawRk4IQWHhgGDmwQ/EC4Xv3C13YxttIyHgS1InQtiRSRzU5mMolkNArNJHqEW0iqtJYAn08QKp6xZqBzCgxArEwxvcLDCNDB6VF1mRBPTICq+RwAU292HyeN02BNk2/3mUmXWSsuX233mc7Ju09rEo9T/nyvuz5rRdx//7C13d60HuP6/4Qwhsb0EudFZLZv11odxtvEB6efFBSyGLe4HZQRwnafH/HGd3/5YPi6WoTYOFUV6WzAGg++WQRQ/+Wwvs1Ln3m7Pj6DmlDL+yrn91GCpBd51qMos2vGTDzlx/2xgZK0mz8w08Hr7P72UzTZnPXoUg6//fHiTSjnz+zp6o/yA/2hMe8FDUAAAAASUVORK5CYII=",
   "klite": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUZmQxeYl8nJyciIiLh3t+Zn5reXBadVC5ilVygcFdMluluhZ5MTEw4iOAhISE4aZ4hISEndB/Gw71ecIS9xMikPghBoDXSPQBMTEzDvreAmnyzusHEv8VISEhFej4AAAD4+PgCAgLo6OjY2NjKyMkXFxcCAgK2trcmJiaIiIeoqKgFBQVHR0d4eHg2NjZYWFiWlpYDAwNoZ2cEBAQEBAQDAwPSSAGzRw5/f39Neao0esn///84i+lVVVUnJyc4dLZpDummAAAAQHRSTlP/7hag//j///////+t/2T/y/////////9Q/////wf/Af78/v7+/i/+/fz9S/z7/fr9z/pxjqz//wL//wH/A27/B2T0cAAAA6VJREFUeNqtlgl74jgMhhOScBRKoZ3OzJ74SmznvgOU4///q5FtQmA7290+u4KWPOF7JVmSY6zNJ836F5rj26cAow4+EyFaLgQO/gE4bs3nsl6UklPmVx8BI/MRVMXKxxIp4812+zfA0TAnJ8tzH2PsM4QIC50PIkQnp8g4IwTlAOA0txen94u+prGwMTgWRGeSYdxEwfs+XNKInEyGjCTKb0xo6PWe30bv+hAs65XAgvZ+cbFYRkPw43b7NgDBcmFLXiq/GcgpL5sqMI5Ho832/Wg4iYRXrACceLZzSWMYiCCIlqdTD2w3p7jMU1/EuGjq6MaZ0jlgRVYmMoyDK/A9lhwKk6ZBr6tqZ1XYiZJByVIKFSaiB46b75lQHcJ+A95i5S27ylK4r3vNcXQFRpnRq7cgIENXGVNfMEQZy3A1VClOZQolVdVMepl/kalWC195rIc+2BkrsZDKL7+TgYk0VllKgZsBWJg1aJl2J5RM1SYPOWcUjIS46IHtxkm12B9kSqeFsHK1KIKoXwwRogwLqGGea4daaXQXU1dEFKNhlmwfpEp5oxqMfvWQqlwwACsRsjsN+c3z+AV2p9YULuMB2AKQU72vvGfjc/4AttNO6HRqWS5BpemcpXfDygeAzcbjtpu5Rn8+Pxx2cP08/WpZFiMoMZ0zKTVYUgT6rh1/m0Hjdo+2zHcPe44QuDdAbjpngBonEGFiy1k37iC555cQoflhD/+9dbm2LFhPeAtUuIRlMch5Mu6+mEK6u8czADRnECQkMC83QKQBEHnj8cRsU8T3hxeG1MQCkBNCzWwYYAR7XvmdjMev80thd4fznGj71YK6EiqKO4BqoG3bCdMphfvHF450wz0AXEJMI3og1YnwBJCZ0rsQ4MUEIKFl2a5LMn8A/ijEpdNf9KrB6/5gPxOQgXHL+hOmpvSjK/BW4H40Jm2nagMB7Pl8N6eEkt/X1ppR6NwAQOegR2zGqNe1E0jd2z88gh2efgGA2msbIuT6kX8BKpwjNPvWdW3b2dDDp/3+/ARmcwKjzkKYeMLFHSARmb2C/BU0xJ2rZ4zMPU6vhsK4GYBI7X4qbbuUTK2T9pvI7CN1J8zugVLddXtVvy2A5KGUZZbFaXq76ADHZicanZLlSQkqfQYJ+PNxcTPeAMCqjbski81zqLeiqKsq6o+V/nwo4NARdyp4MtcVyEY//yUQFUbXaNn9KfVTIKhB3lQfKP96KMJDPgqC/+fHyX8DfgCt/ieEDNDV7AAAAABJRU5ErkJggg==",
   "kodi": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAAAXs+gA//8ZwfoWruIUpdYAf/8UpdYAf38VqNsXsucWreIBqv0Av78TkbwAAP8VqtsPeJ0OeaAAf78To9ASjbgAqqoTnMsTmsgAAH8DN0sAzP8TnMwHvf8FWHYA1P8PbI4UrOARmccAmcwVseYAAD8NgqwQcpMRZogWreAATEwAMzMAJEgAJCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQ6IbMAAAAQHRSTlMA/gH/+IwCcQLmrbIDBFYBpyIiBFpNA3BSAg4FhwYMBiGbOgWcBCVMD8IKBQcHAAAAAAAAAAAAAAAAAAAAAAAA0WJPDwAAAfhJREFUeNqVVemagjAMTFMQqSjsije67rr38f6vt71oQ0Wo9fv8ATPJkEwTgP5TLOGeU6o/jMfvANIUYBqLR4RXxsUvxjIQKs4SPtOpouI/84RJhohSpfRwpg8Xf4gRelKL16qwHMVrPZ4xhv9x8Q1DHAdVTeCcM9ZhbGCY8B4S6hHCQ97FZ8MOCQgJS22psbc+IUHh8aYLJ1cZEt7it3Ufq1nBmhJ0fNm2AjLGq7CDhezvAi4TeMwDPU8Sz3LVQeIrPEDKkhXMCcHijwqvfQXky6V/ZMgFIVA91olElcYzRggdPcRXWlV5MHhCaOuz9niiCmHDPEFVScdHVeSs2/ZKhXF4R2jjF7BigbFSWMpfZS+Ay2Dw8s02JFSqv9gyJGEqv4E3YMcFQuYvk5Ok1AruMpwTq+cCtKi6cmJvUstwQkWShBI+P7yzTA6Hn7nHJcJMPped9p1cbHQkp0rjp360vMkcK1iafKZfqZ5jR5ND6vmmZtKqFm3GOdTGTE4V1ePGdWUyqE/dOntYVYFZg81g4tscO2WQbbbvuUDY0UMtju3G6L+pdewQoPq9Q9Ph6TqBF3bX5CuuCc3wJCtOTZchipHlaK8r8Q+OLxTPmO3HlxYePEOcolZvYRhazzpy7WrG177rtxFVPFKPu2nReq7cGHnW8xsv/gFt1hRm+uItCwAAAABJRU5ErkJggg==",
+  "krita": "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",
   "lazygit": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEWWnZ4cIFYkLT16oIrm5+ivqmVj6o8qLz9qamrm2xsrMkGK19B6fIVFSVYpLz8uNETCu0x9foRfhO+Jw7x9gIaEfILQx0G/v8DJvykrMEGUlpsnLT0qL0ClpqooMEAAAABlaHKIiZC1trmanKPHx8qGiI60tbWnp6nV1ti6vMFZXGddYGvn6OnHxsmeoKZrhM+XmJqPkpaQ/fM3Pz8sMUEqL0AAVVWXo6NjiPG+wcN4h7Jux4tl7JCNuLH87QDS09U4R65+AAAAQHRSTlPqHh3g7O/+5AL7y/3B3IF++b3/9r3H9/T+/sb++8w+AM7F0sbZve3u49XOze/tyf3uvv4KjJED8P7X9fz+8f/ewK4h5AAAAqRJREFUeNqdlmt3ojAQhqOIrdXetu3uEk01ISQgctFarff//692hovWLeHUvh84wpknM4yTN5BhqcZrjRrHMIKX62Hz/s6p1d19E8JKYPh25Tj9QY36jnP1VmZ4G87hdlCfYQBLziEUgMXi3fmm3hcLzNB0vq0mZLhu3Dj974X3nZvGNRkWBfXrVbzi+5A05nn87XgchqMqhWPQbV7FvEGaTgb3Qw80nVJKXVSMF7ihU3z+7I0zYOA0yWsBjD2Lo+i5smdW77EEXo9A6BXhuHzMGIvjPAUyPc8AYDz7JET4y4vHK4DRlPP1uoinKRMFwndPO+55YRWQfHwkFIIESRJS5KDd2WzW5WYAqhcMfqy1Ukprtpyhlt7oK0ApWcPCQgiV/Eq0lFEUCMF23e7TjlYBLmUphXARSEWUlDLAG0ayNtEaIIC1lfSBkKtAlL2qAOIcgHgZaR8EPzTmgFZXAgwAV4iVlAcAWkjs2haLk2RNTYCGV5bS9yM9mUxafrRpWySFDhgAly1zoBUpACa+r5RYieXaVJLLUhYEGRC1WpjiICU0mTKXupUlCX0GTPC9AUjrAGwSlEKiLD7KAJeZulQAB7XZbv7kFQGgU9cEqLxLcrltbwnOEgyTTh86tumPU9glSKE27Y2OIpUh9n5vAFwqlqwgYJawHpingNgYb5qlGIc1WMkiGKc133W0crwZ4ZgCEWD0QyffRbitp5UAtzYEY5AR5O++8xs2bIwJeNV+mHKrvW2TVKMIsfedvR1n8QiEJoDC+tAcqN3u2DAU2RtUAmgzlpX5Umkxbu5M3AyUTlba0tH7rApf+mKV7skqe73nE3Bmxl5pxpkXn8z48ZMZH+0+NNh9+J/dX3ygXH5kXXoo/uDYvfRgv/zT4ScfJxd8/vwDLEEI2oUfKk4AAAAASUVORK5CYII=",
   "libreoffice": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAAAXpQIAfgAWmwIBZgAAvwAYowIQfQEObAATdwAatQMVlwIWmwIA/wATiAEkkQARhAIXmwAYoQIAqgAIVAAVlwMANQAUfwATiQAOhAQktgAkbQAPWgAqqgAZTAAVlQMAKgAAHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABiK5w3AAAAQHRSTlMA9wPsBwTBTyEl/6/PAUwHZge+AxGQCWYNNAcHIgYKRgYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAd2HNYwAAAPVJREFUeNrt1tkOgjAQBdCZaVFAQATc9///SWuFpgvW4dVw36A54RZIpgA6lISh90LrXv5I+X2hXjQLP1u1ILfmsrb9BnMMkq8IMjEs5HiyHkEo9ksvVZGvJNyNFxsLSBRdUFQqsYPKgLULUvKjBRkRAPDfG0GqW1VcoG6Q1YoBoNWtDh/BAepWZlqxAHx2/tSCBfqdv99VcWWBvlUH6cX+NSKgb/XwPmoEDDtvSy6ARItbWXJBv3N2Jf2MI+J5AiDKBMopAGYwgxn8PaBoQtDFZzy5QI3dehlNjWhXHh3s3pi35/T40cFJ4x4dpmfs+DN2GgJ4Ad7mEClGw/NiAAAAAElFTkSuQmCC",
   "librewolf": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAAABqv78/v8CtP6w5f8xuf9Txf8A//8AqvQAf/+M2f8AqPvW8v8Ak9QAv//K7f8AZY8AAP920f8AmdgAVY0AsfIAerMApPIAi8cAmf8ALFhrzf89wP8AnOEAZrIAot4AoOgAZpEAeK4Adp0AnOAAv78AHlxDv/+e4P8AmdgAnN8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABboV58AAAAQHRSTlMA/f/+////AcsC/wX/jwT/KQH/RgnUXLBSBRH//3IUmnMRJiChBBD//xShAAAAAAAAAAAAAAAAAAAAAAAAAAAAii+FTwAAAjdJREFUeNqdVg1zoyAQBRcERetH0iSXpN+9a+/+/w88dgEFNO3YnclM1Pd4+5Z1kbFlDJW5s2GqgX0fyqTXRn2N/2V/+/7QHrU+tod+72/dioqxP7uWAwcK+6fdnen2ejZW/VlbXBQA+tk9WV3+lME95bQqotjjU4BLWdqQMlCeHtlCw7DXeweXtSh8iNpx4P6VmXz9nhNeTmjPIQrwPtWo2Jtbv0ZQI0ZMaRQNXtVO4y32USmjES87XLOcHZeo16EIaKOqSOCd8Lh6mRapRBVivM8Sip0CXizKykVgnIKNQZ01PrH5fC7g/AN9dfhPn9Xg++cBnF+xxI/FBTXQOTy4vlLsBR3bhJolnlaBhpIC/cIG2rIduFTLHO6qZp07cdj57WudgMibaHRbVwKuhhKtM7332olAKZom7HaNErR/eyL0rnixA4l8MROsC9LvadMOPMmoFB2tPQl0wH1O/GDhhixci2L0hKbI2s9Vt7iSCcPu2BGoDsHCZQXvn8OR/bYEnRL4mBBkTNAWviQkEj7RhJClBDE+lC5KaTJ9mbthjsucpvSm87LKxAHMPR7Kmm9csywR3Z02LmuNulgjpK0RN58sVglJ8yXtLVYJaXtHL5Css7aoJ1/RCxS9oouQIaH4FaUhAG4IZHEJG9PRZApDIB4zKwLLMZMMsji6ZJD9i2ZlMirjGsWj8q+qbg3jqfO6W8N4+7jffqBkR9YVz4frl0fW9kNx+7G7/WD/wafDDz5Ovv/8+Q94tB/isjOpJAAAAABJRU5ErkJggg==",
@@ -18647,6 +18760,11 @@ $inputXML = @'
             <Setter Property="Foreground" Value="{DynamicResource LabelboxForegroundColor}"/>
             <Setter Property="Background" Value="{DynamicResource LabelBackgroundColor}"/>
         </Style>
+        <Style x:Key="TabButtonLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="{DynamicResource TabButtonFontSize}"/>
+            <Setter Property="LineHeight" Value="{DynamicResource TabButtonFontSize}"/>
+            <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
+        </Style>
         <Style x:Key="TabToggleButton" TargetType="{x:Type ToggleButton}">
             <Setter Property="Margin" Value="{DynamicResource ButtonMargin}"/>
             <Setter Property="Content" Value=""/>
@@ -18667,7 +18785,7 @@ $inputXML = @'
                                 <ContentPresenter
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
-                                    Margin="10,2,10,2"/>
+                                    Margin="10,0"/>
                             </Border>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -19352,48 +19470,51 @@ $inputXML = @'
 
             <!-- Navigation Buttons Panel -->
             <StackPanel Name="NavDockPanel" Orientation="Horizontal" Grid.Column="0" VerticalAlignment="Center" Margin="5,5,10,5">
-                <StackPanel Name="NavLogoPanel" Orientation="Horizontal" HorizontalAlignment="Left" Background="Transparent" SnapsToDevicePixels="True" Margin="10,0,20,0">
+                <!-- Leave the logo's scaled Viewbox unrounded to avoid clipping at fractional DPI. -->
+                <StackPanel Name="NavLogoPanel" Orientation="Horizontal" HorizontalAlignment="Left" Background="Transparent" SnapsToDevicePixels="True" UseLayoutRounding="False" Margin="10,0,20,0">
                 </StackPanel>
-                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" Width="{DynamicResource TabButtonWidth}"
+                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" MinWidth="{DynamicResource TabButtonWidth}"
                     Background="{DynamicResource ButtonInstallBackgroundColor}" Foreground="white" FontWeight="Bold" Name="WPFTab1BT">
                     <ToggleButton.Content>
-                        <TextBlock FontSize="{DynamicResource TabButtonFontSize}" Background="Transparent" Foreground="{DynamicResource ButtonInstallForegroundColor}" >
+                        <TextBlock Style="{StaticResource TabButtonLabel}" Background="Transparent" Foreground="{DynamicResource ButtonInstallForegroundColor}">
                             安裝
                         </TextBlock>
                     </ToggleButton.Content>
                 </ToggleButton>
-                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" Width="{DynamicResource TabButtonWidth}"
+                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" MinWidth="{DynamicResource TabButtonWidth}"
                     Background="{DynamicResource ButtonTweaksBackgroundColor}" Foreground="{DynamicResource ButtonTweaksForegroundColor}" FontWeight="Bold" Name="WPFTab2BT">
                     <ToggleButton.Content>
-                        <TextBlock FontSize="{DynamicResource TabButtonFontSize}" Background="Transparent" Foreground="{DynamicResource ButtonTweaksForegroundColor}">
+                        <TextBlock Style="{StaticResource TabButtonLabel}" Background="Transparent" Foreground="{DynamicResource ButtonTweaksForegroundColor}">
                             調校
                         </TextBlock>
                     </ToggleButton.Content>
                 </ToggleButton>
-                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" Width="{DynamicResource TabButtonWidth}"
+                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" MinWidth="{DynamicResource TabButtonWidth}"
                     Background="{DynamicResource ButtonConfigBackgroundColor}" Foreground="{DynamicResource ButtonConfigForegroundColor}" FontWeight="Bold" Name="WPFTab3BT">
                     <ToggleButton.Content>
-                        <TextBlock FontSize="{DynamicResource TabButtonFontSize}" Background="Transparent" Foreground="{DynamicResource ButtonConfigForegroundColor}">
+                        <TextBlock Style="{StaticResource TabButtonLabel}" Background="Transparent" Foreground="{DynamicResource ButtonConfigForegroundColor}">
                             設定
                         </TextBlock>
                     </ToggleButton.Content>
                 </ToggleButton>
-                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" Width="{DynamicResource TabButtonWidth}"
+                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" MinWidth="{DynamicResource TabButtonWidth}"
                     Background="{DynamicResource ButtonUpdatesBackgroundColor}" Foreground="{DynamicResource ButtonUpdatesForegroundColor}" FontWeight="Bold" Name="WPFTab4BT">
                     <ToggleButton.Content>
-                        <TextBlock FontSize="{DynamicResource TabButtonFontSize}" Background="Transparent" Foreground="{DynamicResource ButtonUpdatesForegroundColor}">
+                        <TextBlock Style="{StaticResource TabButtonLabel}" Background="Transparent" Foreground="{DynamicResource ButtonUpdatesForegroundColor}">
                             更新
                         </TextBlock>
                     </ToggleButton.Content>
                 </ToggleButton>
-                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0,0,5,0" Height="{DynamicResource TabButtonHeight}" Width="Auto" MinWidth="{DynamicResource TabButtonWidth}"
+                <ToggleButton Style="{StaticResource TabToggleButton}" Margin="0" Height="{DynamicResource TabButtonHeight}" Width="Auto" MinWidth="{DynamicResource TabButtonWidth}"
                     Background="{DynamicResource ButtonWin11ISOBackgroundColor}" Foreground="{DynamicResource ButtonWin11ISOForegroundColor}" FontWeight="Bold" Name="WPFTab5BT">
                     <ToggleButton.Content>
-                        <TextBlock FontSize="{DynamicResource TabButtonFontSize}" Background="Transparent" Foreground="{DynamicResource ButtonWin11ISOForegroundColor}">
+                        <TextBlock Style="{StaticResource TabButtonLabel}" Background="Transparent" Foreground="{DynamicResource ButtonWin11ISOForegroundColor}">
                             Win11 建立工具
                         </TextBlock>
                     </ToggleButton.Content>
                 </ToggleButton>
+                <!-- Keep the gap separate so legacy WPF rounding preserves the auto-width tab's border. -->
+                <Border Width="5"/>
             </StackPanel>
 
             <!-- Search Bar and Action Buttons -->
