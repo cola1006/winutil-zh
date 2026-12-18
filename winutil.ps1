@@ -3,7 +3,7 @@
     Author         : Chris Titus @christitustech
     Runspace Author: @DeveloperDurp
     GitHub         : https://github.com/ChrisTitusTech
-    Version        : 26.12.17
+    Version        : 26.12.18
 #>
 
 param (
@@ -224,7 +224,7 @@ if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]:
 
 # Variable to sync between runspaces
 $sync = [Hashtable]::Synchronized(@{})
-$sync.version = "26.12.17"
+$sync.version = "26.12.18"
 $sync.IsLocalCompile = "false" -eq "true"
 $sync.configs = @{}
 $sync.Buttons = [System.Collections.Generic.List[PSObject]]::new()
@@ -3454,16 +3454,91 @@ function Invoke-WinUtilFontScaling {
 }
 
 function Get-WinUtilPowerShell7Path {
-    $command = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
+    $command = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source } |
+        Select-Object -First 1
+    if ($command) { return [string]$command.Source }
 
-    foreach ($candidate in @(
-            "$env:ProgramFiles\PowerShell\7\pwsh.exe",
-            "$env:LOCALAPPDATA\Microsoft\WindowsApps\pwsh.exe")) {
+    $candidates = @(
+        "$env:ProgramFiles\PowerShell\7\pwsh.exe"
+    )
+    if ($env:ProgramW6432 -and $env:ProgramW6432 -ne $env:ProgramFiles) {
+        $candidates += "$env:ProgramW6432\PowerShell\7\pwsh.exe"
+    }
+    $candidates += "$env:LOCALAPPDATA\Microsoft\WindowsApps\pwsh.exe"
+
+    foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
 
     return $null
+}
+
+function Set-WinUtilPowerShell7ExecutionPolicy {
+    param(
+        [Parameter(Mandatory)]
+        [string]$PwshPath
+    )
+
+    # Inspect persistent scopes directly; WinUtil elevates with -ExecutionPolicy Bypass, which
+    # sets PSExecutionPolicyPreference and masks a Restricted/Undefined persistent policy in
+    # a plain Get-ExecutionPolicy call. Use -EncodedCommand so Windows PowerShell 5.1 does not
+    # strip embedded quotes when passing arguments to pwsh.exe.
+    $scopeQuery = 'foreach ($s in "MachinePolicy","UserPolicy","CurrentUser","LocalMachine") { "$s=$(Get-ExecutionPolicy -Scope $s)" }'
+    $encodedScopeQuery = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($scopeQuery))
+    $scopeLines = @(& $PwshPath -NoProfile -NonInteractive -EncodedCommand $encodedScopeQuery 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $scopeLines.Count -eq 0) {
+        Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "Could not inspect PowerShell 7 execution policy; if the profile does not load, ensure execution policy allows local scripts."
+        return
+    }
+
+    $scopes = @{}
+    foreach ($line in $scopeLines) {
+        if ($line -match '^(MachinePolicy|UserPolicy|CurrentUser|LocalMachine)=(.+)$') {
+            $scopes[$Matches[1]] = $Matches[2].Trim()
+        }
+    }
+
+    if ($scopes.Count -lt 4) {
+        Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "Could not parse all PowerShell 7 execution policy scopes; leaving execution policy unchanged."
+        return
+    }
+
+    # Resolve effective persistent policy in PowerShell precedence order (excluding Process).
+    $effectiveScope = $null
+    $effectivePolicy = "Undefined"
+    foreach ($scopeName in @("MachinePolicy", "UserPolicy", "CurrentUser", "LocalMachine")) {
+        $value = $scopes[$scopeName]
+        if ($value -and $value -ne "Undefined") {
+            $effectiveScope = $scopeName
+            $effectivePolicy = $value
+            break
+        }
+    }
+
+    if ($effectiveScope -in @("MachinePolicy", "UserPolicy")) {
+        if ($effectivePolicy -in @("Restricted", "AllSigned")) {
+            Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "PowerShell 7 execution policy is set to '$effectivePolicy' by $effectiveScope; the profile may not load until policy allows local scripts."
+        }
+        return
+    }
+
+    if ($effectivePolicy -eq "AllSigned") {
+        Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "PowerShell 7 execution policy is explicitly set to 'AllSigned' ($effectiveScope); leaving it unchanged. The unsigned profile will not load unless signed or the policy is relaxed."
+        return
+    }
+
+    if ($effectivePolicy -notin @("Restricted", "Undefined")) {
+        return
+    }
+
+    $updatedPolicy = (& $PwshPath -NoProfile -NonInteractive -Command 'try { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force -ErrorAction Stop } catch { }; (Get-ExecutionPolicy -Scope CurrentUser).ToString()' 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0 -or ([string]$updatedPolicy).Trim() -ne "RemoteSigned") {
+        Write-WinUtilLog -Level "WARN" -Component "Feature" -Message "PowerShell 7 execution policy is '$effectivePolicy' and could not be updated to RemoteSigned; the profile may not load until execution policy allows local scripts."
+        return
+    }
+
+    Write-WinUtilLog -Component "Feature" -Message "Updated PowerShell 7 CurrentUser execution policy from $effectivePolicy to RemoteSigned so the profile can load."
 }
 
 function Invoke-WinUtilInstallPSProfile {
@@ -3477,12 +3552,15 @@ function Invoke-WinUtilInstallPSProfile {
         job log records what happened instead of it scrolling past in a terminal nobody kept.
     #>
 
+    # setup.ps1 also uses winget for Oh My Posh and zoxide, so ensure it is available even when
+    # PowerShell 7 is already installed.
+    Install-WinUtilWinget
+
     $pwshPath = Get-WinUtilPowerShell7Path
     if (-not $pwshPath) {
         Step-WinUtilJob -Status "Installing PowerShell 7" -State "Indeterminate"
         Write-WinUtilLog -Component "Feature" -Message "PowerShell 7 not found, installing it first."
 
-        Install-WinUtilWinget
         Install-WinUtilProgramWinget -Action Install -Programs @("Microsoft.PowerShell") | Out-Null
 
         # WinGet updates the persisted PATH, not this already-running process. Resolve the
@@ -3497,8 +3575,9 @@ function Invoke-WinUtilInstallPSProfile {
 
     $setupUrl = "https://github.com/ChrisTitusTech/powershell-profile/raw/main/setup.ps1"
     # Stop in the child, so a setup failure is a nonzero exit rather than a logged error and a
-    # exit code of zero
-    $output = & $pwshPath -NoProfile -NonInteractive -Command "`$ErrorActionPreference = 'Stop'; irm '$setupUrl' | iex" 2>&1
+    # exit code of zero. Bypass execution policy for the child so fresh Windows installs
+    # (default Restricted) can load Archive and PowerShellGet modules during setup.
+    $output = & $pwshPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; irm '$setupUrl' | iex" 2>&1
     $exitCode = $LASTEXITCODE
 
     $failures = 0
@@ -3518,6 +3597,8 @@ function Invoke-WinUtilInstallPSProfile {
     if ($failures -gt 0) {
         throw "The profile setup script reported $failures error(s); see the log."
     }
+
+    Set-WinUtilPowerShell7ExecutionPolicy -PwshPath $pwshPath
 
     Write-WinUtilLog -Component "Feature" -Message "CTT PowerShell profile installed. Open a new PowerShell 7 session to use it."
 }
@@ -11792,13 +11873,12 @@ function Invoke-WPFSystemRepair {
 
     .DESCRIPTION
         1. Chkdsk - Checks for disk errors, which can cause system file corruption and notifies of early disk failure
-        2. SFC - scans protected system files for corruption and fixes them
-        3. DISM - Repair a corrupted Windows operating system image
+        2. DISM - Repairs the Windows image that SFC uses as a repair source
+        3. SFC - Scans and repairs protected system files after DISM completes without needing a restart
     #>
 
-    # SuccessCodes maps the non-zero exits a step treats as success to what they mean. The codes
-    # are per step because the same number means different things: 1 and 2 are ordinary chkdsk
-    # outcomes, while 1 from sfc is a failure, and 3010 is a repaired image from DISM only.
+    # Exit codes are per step because the same number can mean different things. For example,
+    # 1 is an ordinary CHKDSK outcome and an SFC failure.
     $steps = @(
         @{
             Label = "Checking the disk for errors"
@@ -11811,16 +11891,15 @@ function Invoke-WPFSystemRepair {
             }
         },
         @{
+            Label = "Repairing the Windows image"
+            Arguments = "/c dism /online /cleanup-image /restorehealth"
+            SuccessCodes = @{}
+            RestartCode = 3010
+        },
+        @{
             Label = "Scanning protected system files"
             Arguments = "/c sfc /scannow"
             SuccessCodes = @{}
-        },
-        @{
-            Label = "Repairing the Windows image"
-            Arguments = "/c dism /online /cleanup-image /restorehealth"
-            SuccessCodes = @{
-                3010 = "a restart is needed for the repair to take effect"
-            }
         }
     )
 
@@ -11832,6 +11911,13 @@ function Invoke-WPFSystemRepair {
         # or dism run would still be reported as a completed repair
         $process = Start-Process cmd.exe -ArgumentList $step.Arguments -NoNewWindow -Wait -PassThru
         $exitCode = $process.ExitCode
+
+        if ($null -ne $step.RestartCode -and $exitCode -eq $step.RestartCode) {
+            $message = "DISM completed successfully. Restart Windows, then run 'sfc /scannow' as administrator to finish the scan."
+            Write-Warning $message
+            Show-WinUtilMessage -Message $message -Title "System Corruption Scan" -Icon "Warning" | Out-Null
+            return
+        }
 
         if ($exitCode -ne 0) {
             if ($step.SuccessCodes.ContainsKey($exitCode)) {
@@ -13129,9 +13215,20 @@ function Invoke-WPFUpdatesdisable {
         Set-Service -Name $serviceName -StartupType Disabled
     }
 
-    Remove-Item -Path "C:\Windows\SoftwareDistribution\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "Cleared SoftwareDistribution folder."
-    Write-WinUtilLog -Component "Updates" -Message "Cleared SoftwareDistribution folder."
+    Remove-Item -Path "$env:windir\SoftwareDistribution\*" -Recurse -Force -ErrorAction SilentlyContinue
+    # A missing folder means there is nothing to clear; any other listing error means the cleanup can't be verified.
+    $remaining = Get-ChildItem -Path "$env:windir\SoftwareDistribution" -Force -ErrorAction SilentlyContinue -ErrorVariable listErrors
+    $listFailed = @($listErrors | Where-Object { $_.Exception -isnot [System.Management.Automation.ItemNotFoundException] })
+    if ($listFailed.Count -gt 0) {
+        Write-Host "Could not verify SoftwareDistribution cleanup." -ForegroundColor Yellow
+        Write-WinUtilLog -Component "Updates" -Message "Could not verify SoftwareDistribution cleanup: $($listFailed[0].Exception.Message)" -Level "WARN"
+    } elseif ($remaining) {
+        Write-Host "Could not fully clear SoftwareDistribution folder." -ForegroundColor Yellow
+        Write-WinUtilLog -Component "Updates" -Message "SoftwareDistribution cleanup left items in place." -Level "WARN"
+    } else {
+        Write-Host "Cleared SoftwareDistribution folder."
+        Write-WinUtilLog -Component "Updates" -Message "Cleared SoftwareDistribution folder."
+    }
 
     Write-Host "Disabling update related scheduled tasks..." -ForegroundColor Yellow
     Write-WinUtilLog -Component "Updates" -Message "Disabling update related scheduled tasks."
@@ -13675,6 +13772,15 @@ $sync.configs.applications = @'
     "description": "Dropbox 是一款雲端儲存用戶端，可同步檔案、分享內容，並讓文件在各裝置間隨時可用。",
     "link": "https://www.dropbox.com/desktop",
     "winget": "Dropbox.Dropbox",
+    "foss": false
+  },
+  "WPFInstallduckduckgo": {
+    "category": "瀏覽器",
+    "choco": "na",
+    "content": "DuckDuckGo",
+    "description": "The DuckDuckGo Browser is built to protect your data, not collect it. Includes private search, tracker and ad blocking (even on YouTube), and private, optional AI.",
+    "link": "https://duckduckgo.com/windows",
+    "winget": "DuckDuckGo.DesktopBrowser",
     "foss": false
   },
   "WPFInstalleaapp": {
@@ -17053,7 +17159,7 @@ $sync.configs.tweaks = @'
     "category": "z__進階調校 - 注意",
     "panel": "1",
     "InvokeScript": [
-      "\n      $OneDrivePath = $Env:OneDrive\n      $OneDriveFolderExists = -not [string]::IsNullOrWhiteSpace($OneDrivePath) -and (Test-Path -LiteralPath $OneDrivePath -PathType Container -ErrorAction Stop)\n\n      if ($OneDriveFolderExists) {\n          $OneDriveAcl = Get-Acl -LiteralPath $OneDrivePath -ErrorAction Stop\n      } else {\n          Write-Host \"OneDrive folder is already absent; skipping folder permissions and cleanup.\"\n      }\n\n      try {\n          if ($OneDriveFolderExists) {\n              # Protect user files while the uninstaller runs.\n              icacls $OneDrivePath /deny \"*S-1-5-32-544:(D,DC)\"\n              if ($LASTEXITCODE -ne 0) { throw \"Unable to protect the OneDrive folder (icacls exit code $LASTEXITCODE).\" }\n          }\n\n          Write-Host \"Uninstalling OneDrive...\"\n          Start-Process -FilePath (Join-Path $Env:SystemRoot \"System32\\OneDriveSetup.exe\") -ArgumentList '/uninstall' -Wait -ErrorAction Stop\n\n          # Some of OneDrive files use explorer, and OneDrive uses FileCoAuth\n          Write-Host \"Removing leftover OneDrive Files...\"\n\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'FileCoAuth' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n          Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'Explorer' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n\n          $OneDriveLeftovers = @(\"$Env:LocalAppData\\Microsoft\\OneDrive\", \"$Env:ProgramData\\Microsoft OneDrive\")\n          foreach ($LeftoverPath in $OneDriveLeftovers) {\n              if (Test-Path -LiteralPath $LeftoverPath -ErrorAction Stop) {\n                  Remove-Item -LiteralPath $LeftoverPath -Recurse -Force -ErrorAction Stop\n              }\n          }\n      } finally {\n          if ($OneDriveFolderExists) {\n              # Restore access even when uninstall or leftover cleanup fails.\n              Set-Acl -LiteralPath $OneDrivePath -AclObject $OneDriveAcl -ErrorAction Stop\n          }\n      }\n\n      if ($OneDriveFolderExists -and -not (Get-ChildItem -LiteralPath $OneDrivePath -Force -ErrorAction Stop)) {\n          # Refuse to delete if files appeared after the emptiness check.\n          [System.IO.Directory]::Delete($OneDrivePath, $false)\n          [Environment]::SetEnvironmentVariable('OneDrive', $null, 'User')\n      }\n\n      # OneSyncSvc is a per-user template; Get-Service only exposes user instances.\n      # Skip the operation if this Windows installation has no template.\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Disabled\n      }\n      "
+      "\n      $OneDriveSetupPath = $null\n      $OneDriveStagingDir = $null\n      if (-not [string]::IsNullOrWhiteSpace($Env:SystemRoot)) {\n          $OneDriveSetupPath = @(\n              (Join-Path $Env:SystemRoot \"System32\\OneDriveSetup.exe\"),\n              (Join-Path $Env:SystemRoot \"SysWOW64\\OneDriveSetup.exe\")\n          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1\n      }\n\n      try {\n          if (-not $OneDriveSetupPath -and -not [string]::IsNullOrWhiteSpace($Env:SystemRoot) -and -not [string]::IsNullOrWhiteSpace($Env:LocalAppData)) {\n              $PerUserOneDriveRoot = Join-Path $Env:LocalAppData \"Microsoft\\OneDrive\"\n              if (Test-Path -LiteralPath $PerUserOneDriveRoot -PathType Container) {\n                  $PerUserCandidates = @(Get-ChildItem -LiteralPath $PerUserOneDriveRoot -Directory -ErrorAction SilentlyContinue |\n                      Where-Object { $v = $null; [version]::TryParse($_.Name, [ref]$v) } |\n                      Sort-Object { [version]$_.Name } -Descending |\n                      ForEach-Object { Join-Path $_.FullName \"OneDriveSetup.exe\" } |\n                      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })\n\n                  if ($PerUserCandidates.Count -gt 0) {\n                      $OneDriveStagingDir = Join-Path $Env:SystemRoot (\"Temp\\WinUtil_OneDriveSetup_\" + [guid]::NewGuid().ToString('N'))\n                      [System.IO.Directory]::CreateDirectory($OneDriveStagingDir) | Out-Null\n                      $StagingAcl = [System.Security.AccessControl.DirectorySecurity]::new()\n                      $StagingAcl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]::Access)\n                      Set-Acl -LiteralPath $OneDriveStagingDir -AclObject $StagingAcl -ErrorAction Stop\n\n                      $StagedSetupPath = Join-Path $OneDriveStagingDir \"OneDriveSetup.exe\"\n                      foreach ($Candidate in $PerUserCandidates) {\n                          try {\n                              Copy-Item -LiteralPath $Candidate -Destination $StagedSetupPath -Force -ErrorAction Stop\n                              $sig = Get-AuthenticodeSignature -LiteralPath $StagedSetupPath -ErrorAction SilentlyContinue\n                              if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject -match '(^|,\\s*)CN=Microsoft Corporation(,|$)') {\n                                  $OneDriveSetupPath = $StagedSetupPath\n                                  break\n                              }\n                          } catch {\n                              Write-Warning \"Skipping OneDrive uninstaller candidate '$Candidate': $($_.Exception.Message)\"\n                          }\n                          if (Test-Path -LiteralPath $StagedSetupPath -PathType Leaf) {\n                              try {\n                                  [System.IO.File]::SetAttributes($StagedSetupPath, [System.IO.FileAttributes]::Normal)\n                                  [System.IO.File]::Delete($StagedSetupPath)\n                              } catch { }\n                          }\n                      }\n                  }\n              }\n          }\n\n          if ($OneDriveSetupPath) {\n              $OneDrivePath = $Env:OneDrive\n              $OneDriveFolderExists = -not [string]::IsNullOrWhiteSpace($OneDrivePath) -and (Test-Path -LiteralPath $OneDrivePath -PathType Container -ErrorAction Stop)\n\n              if ($OneDriveFolderExists) {\n                  $OneDriveAcl = Get-Acl -LiteralPath $OneDrivePath -ErrorAction Stop\n              } else {\n                  Write-Host \"OneDrive folder is already absent; skipping folder permissions and cleanup.\"\n              }\n\n              try {\n                  if ($OneDriveFolderExists) {\n                      # Protect user files while the uninstaller runs.\n                      icacls $OneDrivePath /deny \"*S-1-5-32-544:(D,DC)\"\n                      if ($LASTEXITCODE -ne 0) { throw \"Unable to protect the OneDrive folder (icacls exit code $LASTEXITCODE).\" }\n                  }\n\n                  Write-Host \"Uninstalling OneDrive...\"\n                  Start-Process -FilePath $OneDriveSetupPath -ArgumentList '/uninstall' -Wait -ErrorAction Stop\n\n                  # Some of OneDrive files use explorer, and OneDrive uses FileCoAuth\n                  Write-Host \"Removing leftover OneDrive Files...\"\n\n                  Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'FileCoAuth' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n                  Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'Explorer' -ErrorAction Stop | Stop-Process -ErrorAction Stop\n\n                  $OneDriveLeftovers = @(\"$Env:LocalAppData\\Microsoft\\OneDrive\", \"$Env:ProgramData\\Microsoft OneDrive\")\n                  foreach ($LeftoverPath in $OneDriveLeftovers) {\n                      if (Test-Path -LiteralPath $LeftoverPath -ErrorAction Stop) {\n                          Remove-Item -LiteralPath $LeftoverPath -Recurse -Force -ErrorAction Stop\n                      }\n                  }\n              } finally {\n                  if ($OneDriveFolderExists) {\n                      # Restore access even when uninstall or leftover cleanup fails.\n                      Set-Acl -LiteralPath $OneDrivePath -AclObject $OneDriveAcl -ErrorAction Stop\n                  }\n              }\n\n              if ($OneDriveFolderExists -and -not (Get-ChildItem -LiteralPath $OneDrivePath -Force -ErrorAction Stop)) {\n                  # Refuse to delete if files appeared after the emptiness check.\n                  [System.IO.Directory]::Delete($OneDrivePath, $false)\n                  [Environment]::SetEnvironmentVariable('OneDrive', $null, 'User')\n              }\n          } else {\n              Write-Host \"OneDriveSetup.exe not found; skipping uninstaller and leftover cleanup.\"\n          }\n      } finally {\n          if ($OneDriveStagingDir -and (Test-Path -LiteralPath $OneDriveStagingDir -PathType Container)) {\n              try {\n                  foreach ($StagedEntry in [System.IO.Directory]::EnumerateFiles($OneDriveStagingDir, '*', [System.IO.SearchOption]::AllDirectories)) {\n                      [System.IO.File]::SetAttributes($StagedEntry, [System.IO.FileAttributes]::Normal)\n                  }\n                  [System.IO.Directory]::Delete($OneDriveStagingDir, $true)\n              } catch {\n                  Write-Warning \"Unable to remove temporary OneDrive staging directory '$OneDriveStagingDir': $($_.Exception.Message)\"\n              }\n          }\n      }\n\n      # OneSyncSvc is a per-user template; Get-Service only exposes user instances.\n      # Skip the operation if this Windows installation has no template.\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Disabled\n      }\n      "
     ],
     "UndoScript": [
       "\n      Write-Host \"Installing OneDrive\"\n      winget install Microsoft.Onedrive --source winget\n\n      # Enable OneSyncSvc when the per-user service template exists\n      if (Test-Path -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OneSyncSvc') {\n          Set-Service -Name OneSyncSvc -StartupType Automatic\n      }\n      "
@@ -17405,7 +17511,7 @@ $sync.configs.tweaks = @'
     "category": "必要調校",
     "panel": "1",
     "InvokeScript": [
-      "\n      # A temp folder always holds files something has open, including this run's own, and\n      # the job layer counts a logged error as a failed step\n      Remove-Item -Path \"$Env:Temp\\*\" -Recurse -Force -ErrorAction SilentlyContinue\n      Remove-Item -Path \"$Env:SystemRoot\\Temp\\*\" -Recurse -Force -ErrorAction SilentlyContinue\n      "
+      "\n      # A temp folder always holds files something has open, including this run's own, and\n      # the job layer counts a logged error as a failed step. Preserve PowerShell 7's\n      # Windows PowerShell compatibility proxy modules (remoteIpMoProxy_*) so subsequent\n      # tweaks calling Get-AppxPackage continue to work in the same session.\n      $TempDirs = @($Env:Temp)\n      if (-not [string]::IsNullOrWhiteSpace($Env:SystemRoot)) {\n          $TempDirs += Join-Path $Env:SystemRoot 'Temp'\n      }\n      foreach ($TempDir in $TempDirs) {\n          if (-not [string]::IsNullOrWhiteSpace($TempDir) -and (Test-Path -LiteralPath $TempDir -PathType Container -ErrorAction SilentlyContinue)) {\n              Get-ChildItem -LiteralPath $TempDir -Force -ErrorAction SilentlyContinue |\n                  Where-Object Name -notlike 'remoteIpMoProxy_*' |\n                  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue\n          }\n      }\n      "
     ],
     "link": "https://winutil.christitus.com/code-reference/tweaks/essential-tweaks/deletetempfiles"
   },
@@ -18187,6 +18293,7 @@ $sync.configs.icons = @'
   "dotnet8": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAABRK9ZXLuUAAP9VAKpHJcJRKtRGJLoyGYkrGHFLJ8dLJ8QtGHl/AP9EJrhDJLQ9Pb1aMO9HI7g4HJAzM8xMKMgFAHpVVf8wGoM/P/9EJbcUFCg9IaJHJrkOB000KqokAEh/f/8zM5lVAP88Iab/AP87IJ45IJQzInc6H6A8GKpJJ8L///9IJP9bMO5VVVUlD2E/AH9VVapfH99mM/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADjv67LAAAAQHRSTlMA+P4BAzPNNREmtkUSAmdRBP8PRQWTAwMvBLQMT4UKCQcCBQMuAV8fD0EVYQEHyQMiBAMIBQAAAAAAAAAAAAAA3x7QrAAAAW1JREFUeNrtk8d2gzAQRWdUQRYW4ADudnrv+f9vy4hiCCd2kpOFN9wFZ5C4PGkEAAMDxyYSUVMKQRcuKiLIxY7oPwlSXoiq2mj5CpBqSWitqdK+8HcS+E5QiLdAkQI0ogUYMayArKmQKZh1BZWXgmQYtILqCGi+CmxFEWVCJUxTGwQWNtamU0SXBjbo7EHhHFHDW0ew7WyIKHubVmySJQbO41YI4rM4zn2LvaBB9IT7BTIHH62wbeZ4ldAXxjBmuL5sheWEsIeER8My4DvBkzhqxF7Bv3wJrhEU8eTgdL/wDiumYtkI8OMeTvhCMSdZfdJ3RVwU/BshFo0QgWN41XwaAeSc84MJEIPxm63PYc+SrBmv/Uk7EiK49r2pEiYvIbHtCTNQSTIiIfEJNDhOqoQEWckUaFkhY43wTG1U6QNkytGC/NuMMTfUYVMyN6EXrDGa+lujg85/8QsK+Nvz9P+XX2QrVSWv6Y4NDByTT3jwEaTcID+XAAAAAElFTkSuQmCC",
   "dotnet9": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAABRK9ZXLuUAAP9VAKpHJcJRKtRGJLoyGYkrGHFLJ8dLJ8QtGHl/AP9EJrhDJLQ9Pb1aMO9HI7g4HJAzM8xMKMgFAHpVVf8wGoM/P/9EJbcUFCg9IaJHJrkOB000KqokAEh/f/8zM5lVAP88Iab/AP87IJ45IJQzInc6H6A8GKpJJ8L///9IJP9bMO5VVVUlD2E/AH9VVapfH99mM/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADjv67LAAAAQHRSTlMA+P4BAzPNNREmtkUSAmdRBP8PRQWTAwMvBLQMT4UKCQcCBQMuAV8fD0EVYQEHyQMiBAMIBQAAAAAAAAAAAAAA3x7QrAAAAW1JREFUeNrtk8d2gzAQRWdUQRYW4ADudnrv+f9vy4hiCCd2kpOFN9wFZ5C4PGkEAAMDxyYSUVMKQRcuKiLIxY7oPwlSXoiq2mj5CpBqSWitqdK+8HcS+E5QiLdAkQI0ogUYMayArKmQKZh1BZWXgmQYtILqCGi+CmxFEWVCJUxTGwQWNtamU0SXBjbo7EHhHFHDW0ew7WyIKHubVmySJQbO41YI4rM4zn2LvaBB9IT7BTIHH62wbeZ4ldAXxjBmuL5sheWEsIeER8My4DvBkzhqxF7Bv3wJrhEU8eTgdL/wDiumYtkI8OMeTvhCMSdZfdJ3RVwU/BshFo0QgWN41XwaAeSc84MJEIPxm63PYc+SrBmv/Uk7EiK49r2pEiYvIbHtCTNQSTIiIfEJNDhOqoQEWckUaFkhY43wTG1U6QNkytGC/NuMMTfUYVMyN6EXrDGa+lujg85/8QsK+Nvz9P+XX2QrVSWv6Y4NDByTT3jwEaTcID+XAAAAAElFTkSuQmCC",
   "dropbox": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEUAAAAAfeQAg+8Af/8AdNMAdtgAfOIA//8AAP8Aqv8ActAAbMUAf38Af78AWqYAZ7kAbMYAU5UAedwAOWwAVqoAKFAASYkAfOIAZLYAguwAcc0AVf8ASYkAR34AIzUAR3wANFoAed4AGDAAbsgAAH8AVJwAXq4AZv8AasIAUZEAZswAab4Amf8AkP8AqqoAPF0AWaMAmcwAcswAGUwAv/8AfOIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACyB0ODAAAAQHRSTlMA/fwCkK/PAQEDdVACBDJMbDHSEQgOGLQw0FcDLBoOJxLrD4gCT0cFNBwFYwX/AyZyBTwKBJgAAAAAAAAAAAAAAlF1pAAAAoZJREFUeNqtVteWozAMlRWbmlBCCKS3yc5s7///aysXgo1hzuzZ9QPhSPa1dHUlAvBvK4o8U/ja/hnA3DOupveT6+qeoAuPsJiG3wtxtv0xAA+yiUtof4GIywx+dabvcBBk4jXEXm4USNsgYwxZLoHl2kEWKFPQKjybCaIiYdJJbiy67FM0JsZpj5UcRa2x9MIbnVAR9qYgty5ZwJlj7yS3WAOchWNCfuhCpasD2yfdm7bdeLZU0QxQu/Aa716OGEWlxLD38FFcySMGRy7IymgutVI70VKCqY40d5GwOWhh6Yr18Emls5tBXTCLKP7gaR72jKPIoBMH/ZQCreo8KhHF0JqaJgTzEHREiFvtIIrCJ0ena6WaFYTRoBvWXN+7c7VEhPHNu6FkaH2guALuO6Jn2H8jvXn9ExIB9zt8ijyxpkraQyTVJJ0eHfON6KAk3rtJxHBWKkZ+tU/EMmVTtG1PUzjrZYbN+qG9p5jSwl4We1MIepx6eWBQmr6jh11QetWljuGYuPaPanMUrpuh+LSYck+U/KAS/LocEfKhEr6+2Uk3BHgNgZjnvo2mR6eabCBkpJh+4ED0W5tWJz9ZQN7AygqV4Hta1QSSzGI3Aqq6QUmj6DkdyswaTNQomcRGtqXkDPzVGUu6fAAvEhETSM1Jet3SKwYvY0NdXZngJaWH1ZXtUrbm89gw/gK3AsrMhNGlczzlkPPRr8qCcuQ/hxNk2RLCZvTAjGbH58uw6kgW/O03om7frPHkYObw+NqNCY4VlV0x7xtXOboiFZYw+Y0z1JZ206T2mBpfdH1uCseSejoaLy6K5vR6NGAPyEyob1T41n8QCzkK47/5z7F6YzRWXHP4T+sP82EbPFpeZigAAAAASUVORK5CYII=",
+  "duckduckgo": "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",
   "eaapp": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEX+R0cAAAACDUJyJ0T/AADuQ0MREUKMLUSrNEX/PT3/f3/tQkLRPDx9AAAtF0LNPEa0MjKNKSn/VVXROjqqVVXQOzu5LCz///9HHEOTJye1ODjMNzdZIUOmLS00BQV2JyfUPDyqLS1fHx/cQECSHh7hQEB/EhLeQEBVKiqVMERVAAAnExPGKirgPz8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADo129KAAAAQHRSTlP+AP//Ac////8EAq2JAv//TSUDcANEFQH/DBEK/00OBj8hCJIQaQ5uBv8GDRJsAAAAAAAAAAAAAAAAAAAAAAAA6qpcbQAAAh9JREFUeNqVVolyozAMlS8MhDPkbpu2u93tsdv//71KNmCbxIS8GZix0cPSky0Z2CVkuTll2WlTyisfYWq83vvDfS7nCQ/4fLRNt0J0T+1zPxUjlPi8dApGqGLbT18jSFz9zwomWHX2yyUhZ6xRcAWqMR+nBMn+FhDB7zfHGAhrtlMQhTqhQUCQrJ2xR0bLpE+Q7GHWHhm7nmEI+/Xuhj0xbErBLlDATRQ2H2DsG1iArXEKTAbUEoL6l1tCxjpYhA5NkRAqpIVDClAHSxzRGNChFzeXcg8ppNUkitzE4ElUefaChiIUysRQOo9qMbikhQYQPOG+U+oXEnBTxIKseZLwgz/TIqFkTzHCARdIuPZmGiZh40RN9YBPjQppzit0Kqn9IDawZuMhSwKF6oT+jio8esePZZCNhEf8W9KTNA05ikq0NEIQukKK1YgyQpY1zvEqIHguQeKFWPWJoEWFT/CCPnAnIkZb0ZvgkkFBO1nJCZFaaOu68a9y/yFZXeJo+VElL2O187Q1W+NL9SIF8OTHhFinzNYYN58IkXoJHoZ28+VsCwtht7dkR7XMvj9Ay4/ouz2iy4vAmbrLHWWmGcsMVqj7CtmyUvk/3/vF+BYDC768p9zDpNxTQ3mdayiv04ZC2r7FW9bxsmXd3xT7tntBUd+xtms7+HlbhI39HG/sBNws7LltCro6FE177KdmLyfBbUTeupwM158Mcf368wMZeRgKww4OnQAAAABJRU5ErkJggg==",
   "eartrumpet": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEVjVACicQBoKQBlTQBtUgD2rgDRpgAmHQCTagC3iACeaAClcQF4VgDbtQC2jgAqFQDKrQC1kwBPOQDgwQAzJwDJfwJHOAC/vwD/7gAAAADmmgHupQD1tgD//wD7xwAAAAAGBAD+1gDRmAAtKADFlAD/fwB/fwA5OQDSpQBTKwH/AAAwHADNiAG4hADVowDltQDVpwDMigC6hwBzVwHYuACSZwDRlQAYFgBGNQDNiQExJQB0WgCqqgCUZABwWAC/fwCB+YGgAAAAQHRSTlMQ4gthlQijXaGaGGf+z3AicseIsY94aAT/AP39/AH9LU/+8gvSAgIHzg0BDvP+8s+zytYu5v6PD6yybwwDrpsEggywyQAAAhBJREFUeNrtlGdz2kAQhk9IdBtsp672inQSqnQMhOr//6+yJwlsMtgTf8tk2A8alX22vjoGnzR2A/5bQAw+nUHsPwYGguwUVkC9Y67vAkJc3tVhhasuRYmuAxSY9aaT+2mPvkRFhg2iu6Gneu0KMIBdg3NJxnEVQGZqmaHrottNr2UQ0JmQ7zgMNee8saB2YKEJIGT2Lb0CxOQ/PjY9r+kQ0gDxAt3C39iMUQXsMkFDykdPmXvlzTlvU8/tChi6GxBZCVSTiWDBZeJBLY6iOAAv5FiDvnvO0CL8lEGUl5WUNuzKVzE4iF1onf2HXlArgAF0HgpCwNRPVFwNPFo3Nd+o1wSHIjqjenZffhoiA0j8BH6cOtqrGZ+/TVCNNYPg3vcfzEAKoF75Z0DAcHnOYMNpcXuwn32/YVQw9Sdn2Qjoaz6yKgAPKj0vLiiJBUDb5za8nAAb+XKJ5dostX6z6QC2VJXsrb9zOYUyNbVOY70boSHQ8vILtdLQH6UvJ05ollVZm3PL0uSP5A/9S3nnoBwqS3I+1q2meWMTq++Gxt91FIX8838IVLP1XMjUaC9M0PhbVBBaW5Vf++MYyecYFtIuMBwtR8hx7niv4S/VSvJR3vZozbUeI+qRpfX88ERSTN8/BHLqRZG2v/4ic5625J2vPz5m4h2jAlRpNGH2F+dSJliHpUGQso64nd434B8CfgM8ZurLk8+z5AAAAABJRU5ErkJggg==",
   "edge": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEVR3HENZ6M2yWUcod8HbG8JR3E3y5MIOGgEIGIFZqcF+v0JYJ0AefkSdhkHUpUhmK4fra4zy+gEIScBeNN1/3VM3YwAAP8xoFt5//8jqWAA/wALNmcmnKBT0mcvuGENSXpVqlUnr64nq9AssM4optkLQncynj0v/38JM2ICdsz///9Vqv82xZcBbsP/AP9V/6pSxmFEvFpKtFx/f/8HID1/f384wFAAAAANU5kDe9MKhtgsw9MyxOsNTI0zyK9H1YxRwfu0AAAAQHRSTlP8+fn5DPv9/hMMAaACEF/3C+cT0wL3AVkCFAFkY62kZgOiqF8InhwDoKwBA6V0AQNElUgCRgKoAP79/v7++/7+864/KQAAAylJREFUeNqFlumWojAQhcEEDSCr+9bu9j77TAEKvv9bdSUhENDuqXP84eF+uVWpUMGA23BoGB7CkIb0zkOj9Z++tuDwa8DhjL3c7qJou11SYRF+DuBztt+ScxVFsET5C70PUFx+T6LoctYiKt6WaOzcAXCpZXS5XMhZI4qi6BbdCcDmBpiCveNy/OkWBUeubxSGLWAKYSTVTUIAo9FopghD7Y59qfUawoHrdTS6zsDTANRHDX0LQMSgQCvg9/Qg9UREC+heJRHXDn3YRY31yfkGMEYr+F4CDizL9YPANIOAaEiZ0dXA+AUzAYynVEhMqwqTXO4AK2/6jQMH2Et5kpgiEoHcAsYP3FsDE6IkClBuaoFMoG+SBFZzntIr7FEv5WmWZalEJKFqNmR4sugdEXquLiMQJkF5MGpgAn8RcAhPvpTLTmQuhmUWbWAFG3ShZqItT5DZiZ6yY8D13a4OPGLH1810CHGxlZTaAK4CDBUI2OA29ZkVA5PvXxxwvQasJJBq+iyznoCqV2orgG5l8BNOCOjrZyTvLaQB4EGYCH2nY1S7NEdgQGqCmD0ESofZfCLkNYAPEHgmWk69Xn4cM/UWPgh5RUz40cAaslQR3CA38bjzeATaqUIAJ8cDdPHTVBFYgZUnTFpMZw+djo6c+OwwxkBTGVkqMkpMX1hsYNLQdyZiDuDRYGlaIQJImMPLHjYc/p3kFOCHzyUK4CXgwXLVPPUU8oDiYflO2+BrgMUdMCkHy5gLRex5cTl4JYBFDDIdwEACF0JkI5d9Gc4hrgbZAd4Heg2CcJla08PAQvvaqOzHA1W2AvDA+3Kk9zHE7F6wGihbgRa5AnglaxarUR0v3N6fepBRtVFYhAIkdVyvfX/xZOZ5/qQNY+rYg3ZOlREP1FtsXM9WTKokWhZ5HQyYPu77eEBkVnnLQqiTSl9dKNxDElaTEHqTqb7VVxZ6PKe3BJcnbq3XLkXsrD8gpJGVkJsLqPXta/cdERyWaJKrDmIDHfb5xR77OEQIzldZ7ZH3m33x6cBPDKW++0wGris7bX/9ceK0ntvj/3zN8BhT2+73bfve1w98AIV8cJSW9wytAAAAAElFTkSuQmCC",
